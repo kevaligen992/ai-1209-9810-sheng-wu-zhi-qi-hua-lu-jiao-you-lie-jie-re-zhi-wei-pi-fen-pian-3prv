@@ -52,6 +52,15 @@ Canonical ordering key across all modules: `(reactor_id, observed_ts, lot_id)`.
    - `attenuation_weight REAL NOT NULL`
    - `quarantined INTEGER NOT NULL`
    - `reason TEXT NOT NULL`
+4. **`batch_replay_sources`** (one row per committed batch, written in the commit transaction):
+   - `batch_key TEXT PRIMARY KEY REFERENCES reactor_batches(batch_key)`
+   - `policy_version INTEGER NOT NULL` / `micro_batch_size INTEGER NOT NULL`
+   - `lots_json TEXT NOT NULL` (canonical causal-filtered active `SyngasLotRecord` payloads)
+   - `weight_map_json TEXT NOT NULL` (per-reactor slag attenuation weights used by the original commit)
+   - `slag_decisions_json TEXT NOT NULL` / `acc_config_json TEXT NOT NULL`
+   - `created_at_ms INTEGER NOT NULL`
+
+The ledger maintains the invariant that exactly one `gasifier_versions` row is `status='active'` after every commit/rollback/retraction; all prior heads are fenced to `superseded` and retracted batch checkpoints to `retracted`.
 
 ## 3. HTTP Endpoints
 
@@ -87,8 +96,25 @@ Request JSON: `{"target_version": 0, "reason": "sensor_drift"}`.
 Returns `200 OK` with `rolled_back_to_version`, `new_checkpoint_version`, `new_policy_version`, `restored_model_state`, `invalidated_batch_keys`.
 
 ### `POST /api/v1/gasifier/retract`
-Request JSON: `{"batch_key": "shift-09-b1", "reason": "late_analyzer_fault"}`.
-Returns `200 OK` with `retracted_batch_key`, `new_checkpoint_version`, `new_policy_version`, `restored_model_state`, `retracted_lot_keys`.
+Request JSON: `{"batch_key": "shift-09-b1", "reason": "late_analyzer_fault", "strategy": "auto", "max_recompute_lots": 200000, "max_recompute_batches": 50000}`.
+`strategy` is optional and one of `auto` (default), `snapshot`, `recompute`, `cascade`.
+Returns `200 OK` with `retracted_batch_key`, `new_checkpoint_version`, `new_policy_version`, `restored_model_state`, `retracted_lot_keys`, `strategy`, `impact_scope` (target/affected/downstream/surviving batch and lot counts), `rebuilt_ledger` (precise surviving cumulative ledger when recomputing), and `invalidated_batch_keys`.
+
+Retraction adjudication semantics (the existing retraction entry is redone):
+
+- `snapshot`: O(1) restore of the parent checkpoint; exact only when the target is the latest committed batch whose native checkpoint is the current active head (the historical late-retraction contract).
+- `recompute`: stream each still-valid batch's persisted replay source (`batch_replay_sources`: canonical active lots, per-reactor slag weights/decisions, accumulator config) in commit order and re-run alignment, gradient steps, and exact 28-digit reduction. The rebuilt active head equals a clean replay of the surviving shifts: later trajectories stay consistent with their own data and the ledger loses only the retracted portion. Peak Python memory is proportional to the largest replayed batch.
+- `cascade`: set-based invalidation of the whole affected suffix (target plus every later committed batch) and O(1) predecessor-snapshot restore. Fast and memory-bounded for massive scopes, but also voids unaffected downstream normal shifts.
+- `auto`: `snapshot` when exactly applicable; otherwise `recompute` when replay sources are complete and the surviving scope is within the configured budget; otherwise `cascade`. An explicit `recompute` without persisted sources is a `400`; an unknown strategy is a `400`.
+
+Every mutation leaves exactly one `gasifier_versions` row with `status='active'`; `get_latest_version` reads only that row. Retracted batch versions/batches are `retracted`; superseded history is `superseded` and can never be read as active.
+
+### `POST /api/v1/gasifier/retract-bulk`
+Request JSON: `{"batch_keys": ["shift-09-b1", "shift-09-b3"], "reason": "...", "strategy": "auto"}`.
+Retracts many committed batches in one `BEGIN IMMEDIATE` transaction with a single scope decision and at most one surviving-chain rebuild; returns the `BulkRetractionReport` shape (`retracted_batch_keys`, `voided_batch_keys`, `strategy`, `impact_scope`, `rebuilt_ledger`, ...).
+
+### `CLI retract-probe`
+`python3 -m biomass_tar_calor.cli retract-probe [--items N]` replays the early-fault / normal / late-shift incident over the real pipeline and exits `0` iff all trajectory, ledger, single-active, and cascade invariants hold.
 
 ## 4. CLI Contract
 

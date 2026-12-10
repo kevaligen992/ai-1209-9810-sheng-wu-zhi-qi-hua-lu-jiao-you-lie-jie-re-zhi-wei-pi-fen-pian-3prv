@@ -19,6 +19,7 @@ Run the built-in CLI subcommands:
 PYTHONPATH=src python3 -m biomass_tar_calor.cli demo
 PYTHONPATH=src python3 -m biomass_tar_calor.cli bench --items 180 --batches 5
 PYTHONPATH=src python3 -m biomass_tar_calor.cli fault-replay --items 36
+PYTHONPATH=src python3 -m biomass_tar_calor.cli retract-probe --items 12
 PYTHONPATH=src python3 -m biomass_tar_calor.cli serve --host 127.0.0.1 --port 8080
 ```
 
@@ -45,7 +46,9 @@ When running `serve`, the service exposes JSON endpoints over `ThreadingHTTPServ
 - `GET /api/v1/gasifier/versions` — Ordered history of committed, superseded, and retracted checkpoint versions.
 - `POST /api/v1/gasifier/commit` — Run causal slicing, alignment, exact reduction, slag gating, gradient step, and transactional checkpoint commit (`batch_key`, `lots`, `window_cutoff_ts`).
 - `POST /api/v1/gasifier/rollback` — Roll back to a prior `target_version`, advance monotonic `policy_version`, and reset downstream accumulators.
-- `POST /api/v1/gasifier/retract` — Retract a committed `batch_key`, restore its parent checkpoint snapshot, and advance the active policy generation.
+- `POST /api/v1/gasifier/retract` — Retract a committed `batch_key` through scope adjudication (`auto`/`snapshot`/`recompute`/`cascade`): precise surviving-shift trajectory rebuild with the exact surviving ledger, or bounded cascade suffix void; advances the active policy generation and keeps exactly one active checkpoint.
+- `POST /api/v1/gasifier/retract-bulk` — Retract many `batch_keys` in one transaction with a single rebuild/decision.
+- `python3 -m biomass_tar_calor.cli retract-probe` — Terminal replay of the early-fault/normal/late-shift retraction incident with pass/fail invariants.
 
 ## Roadmap & Phase-2 Extension Points
 

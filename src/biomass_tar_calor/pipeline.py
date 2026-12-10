@@ -1,14 +1,19 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+import json
+from dataclasses import asdict, dataclass
+from typing import Any, Iterable, Mapping, Sequence
 
-from biomass_tar_calor.catalyst_step_acc.contracts import AccumulatorConfig
+from biomass_tar_calor.catalyst_step_acc.contracts import AccumulatorConfig, CalorificModelState
 from biomass_tar_calor.catalyst_step_acc.service import CatalystStepAccService
 from biomass_tar_calor.gasifier_ckpt_db.contracts import (
+    BatchReplaySource,
+    BulkRetractionReport,
     CommitBatchRequest,
     GasifierVersionRow,
+    RebuiltCheckpoint,
     RetractionLedgerReport,
+    RetractionPolicy,
     RollbackReport,
 )
 from biomass_tar_calor.gasifier_ckpt_db.service import GasifierCkptDbService
@@ -132,6 +137,24 @@ class GasifierCalorPipeline:
         previous_state = self.accumulator.state
         step_outcome = self.accumulator.finalize_step(expected_policy_version=policy_ver)
 
+        replay_source = BatchReplaySource(
+            batch_key=batch_key,
+            policy_version=policy_ver,
+            micro_batch_size=micro_batch_size,
+            lots_json=json.dumps(
+                [lot.to_dict() for lot in reader_report.active_lots],
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+            weight_map_json=json.dumps(dict(slag_audit.weight_map), sort_keys=True),
+            slag_decisions_json=json.dumps(
+                [decision.to_dict() for decision in slag_audit.decisions],
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+            acc_config_json=json.dumps(asdict(self.accumulator.config), sort_keys=True),
+        )
+
         commit_req = CommitBatchRequest(
             batch_key=batch_key,
             payload_digest=digest,
@@ -140,6 +163,7 @@ class GasifierCalorPipeline:
             ledger=weighted_ledger,
             model_state=step_outcome.new_state,
             slag_audit=slag_audit,
+            replay_source=replay_source,
         )
         try:
             commit_res = self.db.commit_batch(commit_req)
@@ -170,11 +194,121 @@ class GasifierCalorPipeline:
         self.slag_gate.advance_policy_version(report.new_policy_version)
         return report
 
-    def retract_batch(self, batch_key: str, reason: str = "late_reactor_retraction") -> RetractionLedgerReport:
-        report = self.db.retract_reactor_batch(batch_key=batch_key, reason=reason)
+    def retract_batch(
+        self,
+        batch_key: str,
+        reason: str = "late_reactor_retraction",
+        strategy: str = "auto",
+        retraction_policy: RetractionPolicy | None = None,
+    ) -> RetractionLedgerReport:
+        """Retract via the ledger's scope adjudication entry.
+
+        ``auto`` rebuilds the surviving shift trajectories exactly when the
+        impact scope is bounded and replay sources exist, otherwise cascade
+        voids the affected suffix. Pass ``strategy="recompute"`` /
+        ``"cascade"`` / ``"snapshot"`` to force a path.
+        """
+        report = self.db.retract_reactor_batch(
+            batch_key=batch_key,
+            reason=reason,
+            strategy=strategy,
+            retraction_policy=retraction_policy,
+            rebuild_fn=self._rebuild_from_sources,
+        )
         self.accumulator.reset_for_epoch(report.new_policy_version, report.restored_model_state)
         self.slag_gate.advance_policy_version(report.new_policy_version)
         return report
+
+    def retract_batches(
+        self,
+        batch_keys: Sequence[str],
+        reason: str = "bulk_retraction",
+        strategy: str = "auto",
+        retraction_policy: RetractionPolicy | None = None,
+    ) -> BulkRetractionReport:
+        """Retract many batches in one transaction with a single rebuild."""
+        report = self.db.retract_many_batches(
+            batch_keys,
+            reason=reason,
+            strategy=strategy,
+            retraction_policy=retraction_policy,
+            rebuild_fn=self._rebuild_from_sources,
+        )
+        self.accumulator.reset_for_epoch(report.new_policy_version, report.restored_model_state)
+        self.slag_gate.advance_policy_version(report.new_policy_version)
+        return report
+
+    def _rebuild_from_sources(
+        self,
+        sources: Iterable[BatchReplaySource],
+        origin_state: CalorificModelState,
+    ) -> RebuiltCheckpoint:
+        """Stream surviving batch sources and replay the exact shift trajectory.
+
+        Mirrors :meth:`commit_micro_batches` per surviving batch: canonical
+        micro slicing, merged centered anchor stats, alignment, gradient shards
+        under the persisted slag weight map and accumulator config, and one
+        finalized model step per shift. Lot payloads are parsed one batch at a
+        time; the cumulative exact ledger is the canonical re-reduction of all
+        surviving weighted leaves.
+        """
+        accumulator: CatalystStepAccService | None = None
+        cumulative_shards: list[tuple[Any, ...]] = []
+        replayed_batch_count = 0
+
+        for source in sources:
+            if accumulator is None:
+                # Honor the exact accumulator configuration recorded at commit
+                # time so a rebuild is self-contained (e.g. across process reopen).
+                persisted_config = AccumulatorConfig(**json.loads(source.acc_config_json))
+                accumulator = CatalystStepAccService(config=persisted_config, initial_state=origin_state)
+            if accumulator.state.policy_version != source.policy_version:
+                accumulator.reset_for_epoch(source.policy_version, accumulator.state)
+
+            lots = [SyngasLotRecord(**item) for item in json.loads(source.lots_json)]
+            weight_map = json.loads(source.weight_map_json)
+            micro_size = source.micro_batch_size if source.micro_batch_size > 0 else 4
+            active = sorted(lots, key=lambda lot: lot.canonical_key())
+            slices = [active[i : i + micro_size] for i in range(0, len(active), micro_size)]
+            if not slices:
+                slices = [()]
+
+            merged_stats: CaloricAnchorStats | None = None
+            for chunk in slices:
+                part_stats = self.aligner.compute_anchor_stats(chunk)
+                merged_stats = (
+                    part_stats
+                    if merged_stats is None
+                    else self.aligner.merge_anchor_stats(merged_stats, part_stats)
+                )
+
+            for chunk in slices:
+                pack = self.aligner.align_lots(chunk, stats=merged_stats)
+                grad_shard = accumulator.compute_grad_shard(
+                    pack.rows,
+                    policy_version=source.policy_version,
+                    reactor_weights=weight_map,
+                )
+                accumulator.accumulate_shard(grad_shard)
+
+            accumulator.finalize_step(expected_policy_version=source.policy_version)
+            batch_weighted_shards = [
+                self.reducer.build_contributions(chunk, reactor_weights=weight_map)
+                for chunk in slices
+            ]
+            cumulative_shards.extend(batch_weighted_shards)
+            replayed_batch_count += 1
+
+        if accumulator is None:
+            # No surviving batches: the rebuilt head is the pristine origin.
+            accumulator = CatalystStepAccService(config=self.accumulator.config, initial_state=origin_state)
+
+        rebuilt_ledger = self.reducer.merge_contribution_shards(cumulative_shards)
+        return RebuiltCheckpoint(
+            ledger=rebuilt_ledger,
+            model_state=accumulator.state,
+            replayed_batch_count=replayed_batch_count,
+        )
 
     def list_versions(self, limit: int = 50) -> list[dict[str, Any]]:
         return [row.to_dict() for row in self.db.list_versions(limit=limit)]

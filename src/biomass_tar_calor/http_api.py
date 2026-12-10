@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 from biomass_tar_calor.catalyst_step_acc.contracts import PolicyFenceError
 from biomass_tar_calor.gasifier_ckpt_db.contracts import (
     IdempotencyMismatchError,
+    RetractionPolicy,
     VersionConflictError,
 )
 from biomass_tar_calor.pipeline import GasifierCalorPipeline
@@ -22,6 +23,7 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/gasifier/commit", "summary": "Align, reduce, gate, and commit a reactor batch"},
     {"method": "POST", "path": "/api/v1/gasifier/rollback", "summary": "Rollback checkpoint to target version and advance policy epoch"},
     {"method": "POST", "path": "/api/v1/gasifier/retract", "summary": "Retract a committed reactor batch and isolate downstream state"},
+    {"method": "POST", "path": "/api/v1/gasifier/retract-bulk", "summary": "Retract many committed batches in one transaction with scope adjudication"},
 )
 
 
@@ -59,6 +61,9 @@ class GasifierApiRouter:
 
             if verb == "POST" and path == "/api/v1/gasifier/retract":
                 return self._handle_retract(body or {})
+
+            if verb == "POST" and path == "/api/v1/gasifier/retract-bulk":
+                return self._handle_retract_bulk(body or {})
 
             return HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {verb} {path}"}
 
@@ -106,12 +111,49 @@ class GasifierApiRouter:
         report = self.pipeline.rollback_version(target_version=target_version, reason=reason)
         return HTTPStatus.OK, report.to_dict()
 
+    def _retraction_policy_from_payload(self, payload: dict[str, Any]) -> RetractionPolicy | None:
+        strategy = str(payload.get("strategy", "auto") or "auto").strip().lower()
+        max_lots = payload.get("max_recompute_lots")
+        max_batches = payload.get("max_recompute_batches")
+        if max_lots is None and max_batches is None and strategy == "auto":
+            return None
+        return RetractionPolicy(
+            strategy=strategy,
+            max_recompute_lots=int(max_lots) if max_lots is not None else RetractionPolicy().max_recompute_lots,
+            max_recompute_batches=int(max_batches) if max_batches is not None else RetractionPolicy().max_recompute_batches,
+        )
+
     def _handle_retract(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         batch_key = str(payload.get("batch_key", "")).strip()
         if not batch_key:
             raise ValueError("batch_key is required")
         reason = str(payload.get("reason", "api_retraction")).strip() or "api_retraction"
-        report = self.pipeline.retract_batch(batch_key=batch_key, reason=reason)
+        strategy = str(payload.get("strategy", "auto") or "auto").strip().lower()
+        policy = self._retraction_policy_from_payload(payload)
+        report = self.pipeline.retract_batch(
+            batch_key=batch_key,
+            reason=reason,
+            strategy=strategy,
+            retraction_policy=policy,
+        )
+        return HTTPStatus.OK, report.to_dict()
+
+    def _handle_retract_bulk(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        raw_keys = payload.get("batch_keys")
+        if not isinstance(raw_keys, list) or not raw_keys:
+            raise ValueError("batch_keys must be a non-empty JSON list")
+        batch_keys = [str(key).strip() for key in raw_keys if str(key).strip()]
+        if not batch_keys:
+            raise ValueError("batch_keys must contain non-empty strings")
+        reason = str(payload.get("reason", "api_bulk_retraction")).strip() or "api_bulk_retraction"
+        strategy = str(payload.get("strategy", "auto") or "auto").strip().lower()
+        policy = self._retraction_policy_from_payload(payload)
+        report = self.pipeline.retract_batches(
+            batch_keys=batch_keys,
+            reason=reason,
+            strategy=strategy,
+            retraction_policy=policy,
+        )
         return HTTPStatus.OK, report.to_dict()
 
 

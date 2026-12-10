@@ -39,6 +39,10 @@ class CatalystStepAccService:
         return self._state
 
     @property
+    def config(self) -> AccumulatorConfig:
+        return self._config
+
+    @property
     def pending_lot_count(self) -> int:
         return sum(shard.lot_count for shard in self._pending_shards)
 
